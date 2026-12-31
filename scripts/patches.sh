@@ -16,6 +16,17 @@ WORKSPACE=${WORKSPACE:-$(cd "${KERNEL_DIR}/.." && pwd)}
 # with the working directory changed into the kernel tree.
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
+# Optional patches may fall back only when the preflight rejected the diff.
+# A write error can leave a partially patched tree, so stop in the caller.
+try_kernel_patch() {
+	if ( cd "$KERNEL_DIR" || exit 2; apply_patch "$1" 1 ); then
+		return 0
+	elif [ "$?" -eq 1 ]; then
+		return 1
+	fi
+	die "error applying $1 in $KERNEL_DIR; refusing to continue"
+}
+
 # ====================================================================== SUSFS
 
 # susfs_branch_for KVER -- map a kernel version onto a susfs4ksu branch.
@@ -38,6 +49,18 @@ susfs_branch_for() {
 		6.12) echo "gki-android16-6.12" ;;
 		*)    echo "" ;;
 	esac
+}
+
+# setup.sh also accepts tags and commit IDs. Identify the modular legacy
+# layout by files touched by the port, which are absent from the dev tree.
+susfs_next_legacy() {
+	local dir=$1 ref=${KSU_REF_RESOLVED:-${KSU_REF:-}}
+	[ "${KSU_VARIANT:-}" = "kernelsu-next" ] || return 1
+	[ "$ref" = "legacy" ] || {
+		[ -f "$dir/kernel/compat/kernel_compat.c" ] &&
+		[ -f "$dir/kernel/hook/lsm_hooks.c" ] &&
+		[ -f "$dir/kernel/supercall/dispatch.c" ]
+	}
 }
 
 susfs_apply() {
@@ -65,32 +88,61 @@ susfs_apply() {
 	local kp="${susfs_dir}/kernel_patches"
 	[ -d "$kp" ] || die "unexpected susfs4ksu layout: ${kp} missing"
 
+	# Check the ABI before copying files or modifying either source tree.
+	local sv ksu_dir="${KERNEL_DIR}/${KSU_DIR:-KernelSU}" bundled=false
+	local ksu_patch="${kp}/KernelSU/10_enable_susfs_for_ksu.patch"
+	[ -f "$kp/fs/susfs.c" ] && [ -f "$kp/include/linux/susfs.h" ] \
+		|| die "missing SUSFS sources in $kp"
+	sv=$(sed -nE 's/.*SUSFS_VERSION[[:space:]]+"([^"]+)".*/\1/p' \
+		"$kp/include/linux/susfs.h" | head -n1)
+	if susfs_is_bundled; then
+		bundled=true
+	elif [ -d "$ksu_dir" ] && susfs_next_legacy "$ksu_dir"; then
+		[ "${sv#v}" = "1.5.5" ] \
+			|| die "KernelSU-Next legacy requires SUSFS v1.5.5 for the local port; $branch provides ${sv:-an unknown version}"
+		ksu_patch="$REPO_ROOT/patches/susfs/10_enable_susfs_for_ksu-legacy.patch"
+		[ -f "$ksu_patch" ] || die "missing KernelSU-Next legacy patch: $ksu_patch"
+		info "using local SUSFS KernelSU patch override: $ksu_patch"
+	fi
+
 	# 1. Drop in the SUSFS sources. The non-GKI branches carry sus_su.c too.
 	info "copying SUSFS sources into the kernel tree"
-	cp -v "${kp}/fs/"*.c              "${KERNEL_DIR}/fs/"            2>/dev/null || true
-	cp -v "${kp}/include/linux/"*.h   "${KERNEL_DIR}/include/linux/" 2>/dev/null || true
+	cp -v "${kp}/fs/"*.c "${KERNEL_DIR}/fs/" || die "failed to copy SUSFS sources"
+	cp -v "${kp}/include/linux/"*.h "${KERNEL_DIR}/include/linux/" || die "failed to copy SUSFS headers"
 
 	# 2. Patch the kernel itself.
 	local kernel_patch="${kp}/50_add_susfs_in_${branch}.patch"
-	[ -f "$kernel_patch" ] || {
-		# Fall back to whatever 50_* patch the branch actually ships.
-		kernel_patch=$(find "$kp" -maxdepth 1 -name '50_add_susfs_in_*.patch' | head -n1)
-	}
-	[ -n "$kernel_patch" ] && [ -f "$kernel_patch" ] \
-		|| die "no 50_add_susfs_in_*.patch found in ${kp}"
+	# Local override: sm8250 4.19 kernels need extra fixes on top of the
+	# upstream kernel-4.19 patch (see patches/susfs/).
+	local local_kernel_patch="$REPO_ROOT/patches/susfs/50_add_susfs_in_kernel-4.19-sm8250.patch"
+	local applied=0
+	if [ "$kver" = "4.19" ] && [ "$branch" = "kernel-4.19" ] &&
+	   [ "${sv#v}" = "1.5.5" ] && [ -f "$local_kernel_patch" ]; then
+		info "trying local SUSFS kernel patch override: $local_kernel_patch"
+		if try_kernel_patch "$local_kernel_patch"; then
+			applied=1
+		else
+			warn "local SUSFS kernel patch override did not apply; falling back to the upstream ${branch} patch"
+		fi
+	fi
+	if [ "$applied" -eq 0 ]; then
+		[ -f "$kernel_patch" ] || {
+			# Fall back to whatever 50_* patch the branch actually ships.
+			kernel_patch=$(find "$kp" -maxdepth 1 -name '50_add_susfs_in_*.patch' | head -n1)
+		}
+		[ -n "$kernel_patch" ] && [ -f "$kernel_patch" ] \
+			|| die "no 50_add_susfs_in_*.patch found in ${kp}"
 
-	( cd "$KERNEL_DIR" && apply_patch "$kernel_patch" 1 ) \
-		|| die "the SUSFS kernel patch did not apply cleanly.
+		try_kernel_patch "$kernel_patch" \
+			|| die "the SUSFS kernel patch did not apply cleanly.
        This usually means SUSFS_BRANCH does not match your kernel. Detected
        kernel ${kver}, used branch '${branch}'."
+	fi
 
 	# 3. Patch the KernelSU side -- but only when the variant does not already
 	#    ship SUSFS support. SukiSU-Nova's 'builtin' branch, for instance,
 	#    declares CONFIG_KSU_SUSFS itself; applying the patch on top conflicts.
-	local ksu_dir="${KERNEL_DIR}/${KSU_DIR:-KernelSU}"
-	local ksu_patch="${kp}/KernelSU/10_enable_susfs_for_ksu.patch"
-
-	if susfs_is_bundled; then
+	if $bundled; then
 		info "${KSU_NAME:-the selected variant} already bundles SUSFS at ref '${KSU_REF_RESOLVED:-}'; skipping 10_enable_susfs_for_ksu.patch"
 	elif [ ! -d "$ksu_dir" ]; then
 		warn "KernelSU directory ${ksu_dir} not found; skipping the KernelSU-side SUSFS patch"
@@ -108,9 +160,6 @@ susfs_apply() {
 	fi
 
 	# Record the SUSFS version for the build summary.
-	local sv
-	sv=$(sed -nE 's/.*SUSFS_VERSION[[:space:]]+"([^"]+)".*/\1/p' \
-		"${KERNEL_DIR}/include/linux/susfs.h" 2>/dev/null | head -n1)
 	export_env SUSFS_VERSION "${sv:-unknown}"
 	export_env SUSFS_BRANCH_RESOLVED "$branch"
 	ok "SUSFS ${sv:-?} applied from branch ${branch}"
@@ -356,7 +405,7 @@ hide_stuff_apply() {
 	dir=$(sukisu_patch_dir)
 	patch="${dir}/69_hide_stuff.patch"
 	[ -f "$patch" ] || { warn "69_hide_stuff.patch not found in the patch repo; skipping"; endgroup; return 0; }
-	( cd "$KERNEL_DIR" && apply_patch "$patch" 1 ) || warn "hide_stuff did not apply cleanly; continuing"
+	try_kernel_patch "$patch" || warn "hide_stuff did not apply cleanly; continuing"
 	endgroup
 }
 
@@ -377,7 +426,7 @@ hooks_patch_apply() {
 			https://github.com/ReSukiSU/ReSukiSU_Patches.git "$dir" || true
 		local p="${dir}/scope-minimized/kernel-${kver}.patch"
 		if [ -f "$p" ]; then
-			if ( cd "$KERNEL_DIR" && apply_patch "$p" 1 ); then
+			if try_kernel_patch "$p"; then
 				patched=true
 			fi
 		else
@@ -391,7 +440,7 @@ hooks_patch_apply() {
 		dir=$(sukisu_patch_dir)
 		for p in "${dir}/${kver}/"*hook*.patch "${dir}/hooks/syscall_hooks.patch"; do
 			[ -f "$p" ] || continue
-			if ( cd "$KERNEL_DIR" && apply_patch "$p" 1 ); then
+			if try_kernel_patch "$p"; then
 				patched=true
 				break
 			fi
